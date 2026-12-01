@@ -18,7 +18,6 @@ from enum import Enum
 from typing import Any, Dict, FrozenSet, Optional, Tuple
 
 import llm_util
-from program.layout import RankLayout, cluster_coords
 
 
 class MemKind(Enum):
@@ -30,9 +29,6 @@ class MemKind(Enum):
     QKV_PROJ = "qkv_proj"
     ATTENTION = "attention"
     OUTPUT_PROJ = "output_proj"
-    SSM_PROJ_CONV = "ssm_proj_conv"
-    SSM_SCAN = "ssm_scan"
-    SSM_GATE_OUT_PROJ = "ssm_gate_out_proj"
     LAYERNORM2 = "layernorm2"
     MLP = "MLP"
     ROUTER = "router"
@@ -43,7 +39,6 @@ class MemKind(Enum):
 _OP_NAME_TO_MEM_KIND: Dict[str, MemKind] = {
     kind.value: kind for kind in MemKind
 }
-_OP_NAME_TO_MEM_KIND.update({name: MemKind.MLP for name in ("ffn1", "gelu", "ffn2")})
 
 
 def mem_kind_from_op_name(op_name: str) -> MemKind:
@@ -58,9 +53,6 @@ TRANSFORMER_OP_KINDS: FrozenSet[MemKind] = frozenset(
         MemKind.QKV_PROJ,
         MemKind.ATTENTION,
         MemKind.OUTPUT_PROJ,
-        MemKind.SSM_PROJ_CONV,
-        MemKind.SSM_SCAN,
-        MemKind.SSM_GATE_OUT_PROJ,
         MemKind.LAYERNORM2,
         MemKind.MLP,
         MemKind.MOE_DISPATCH,
@@ -94,12 +86,9 @@ class MemoryEstimator:
         gemm_shapes: Optional[Dict[str, Any]] = None,
         kv_cache_tokens: Optional[int] = None,
         zero3_ephemeral_peak_bytes: Optional[float] = None,
+        flash_attention: Optional[bool] = None,
     ) -> Dict[str, Any]:
         tc = self.time_calc
-        if getattr(tc, "ssm", None) is not None and getattr(tc, "cim_model", None) is None:
-            from ssm_gpu import build_memory_data
-            return build_memory_data(self, mode=mode, batch_size=batch_size,
-                seq_len=seq_len, gemm_shapes=gemm_shapes, kv_cache_tokens=kv_cache_tokens)
         precision = tc.precision
 
         dp = max(1, int(getattr(tc, "dp", 1)))
@@ -111,7 +100,8 @@ class MemoryEstimator:
         tp_ep = bool(getattr(tc, "tp_ep", True))
         moe_group = ep
         zero_stage = int(getattr(tc, "zero_stage", 0) or 0)
-        flash_attention = bool(getattr(tc, "flash_attention", False))
+        if flash_attention is None:
+            flash_attention = bool(getattr(tc, "flash_attention", False))
         full_recomputation = bool(getattr(tc, "full_recomputation", False))
         use_moe = bool(getattr(tc, "use_moe", False))
         disable_embedding_unembedding = bool(
@@ -163,16 +153,6 @@ class MemoryEstimator:
             key_seq_len=(kv_cache_tokens if mode == "inference" and kv_cache_tokens is not None else seq_len),
             swiglu_mlp=getattr(tc, "swiglu_mlp", False),
         )
-        if str(getattr(getattr(tc, "hw_config", None), "device_class", "gpu")).lower() == "fws_cim":
-            # FWS-CIM weights are stationary in the analog arrays, not in the
-            # DRAM stub (which stands in for the activation buffer): drop the
-            # weight bytes so the memory tables report activation feasibility.
-            # Zeroing weight_memory_layer_dense also zeroes bytes_per_param_weight
-            # below, which removes the embedding / head static bytes (fws_cim is
-            # inference-only, so grad/opt per-param bytes are already zero).
-            transformer_mem_layer_dense -= weight_memory_layer_dense
-            transformer_static_layer_dense -= weight_memory_layer_dense
-            weight_memory_layer_dense = 0.0
         transformer_mem_layer_moe = transformer_mem_layer_dense
         transformer_act_layer_moe = transformer_act_layer_dense
         transformer_act_layer_inf_moe = transformer_act_layer_inf_dense
@@ -308,7 +288,7 @@ class MemoryEstimator:
         if sw_config is not None:
             const_mem_offset_bytes = float(getattr(sw_config, "const_mem_offset", 0.0) or 0.0)
 
-        def _build_rank_layout() -> Optional[RankLayout]:
+        def _build_rank_layout():
             hw_config = getattr(tc, "hw_config", None)
             layout = getattr(hw_config, "network_layout", None)
             dimensions = getattr(layout, "dimensions", None) if layout is not None else None
@@ -317,27 +297,79 @@ class MemoryEstimator:
 
             ep = max(1, int(getattr(tc, "ep", 1)))
             axis_sizes = {"tp": tp, "cp": cp, "ep": ep, "pp": pp, "dp": dp_layout}
-            rank_layout, _ = RankLayout.from_network_layout(
-                layout,
-                axis_sizes,
-                False,
-                extract_optimize_2dmap=False,
-                unsupported_axis_context="memory estimation",
-                empty_axis_order_is_none=True,
-            )
-            return rank_layout
+            axis_order = []
+            for dim in dimensions:
+                dim_axes = [str(axis).strip().lower() for axis in getattr(dim, "parallelisms", ()) or ()]
+                for name in dim_axes:
+                    if name not in axis_sizes:
+                        raise ValueError(
+                            f"Unsupported parallelism axis '{name}' in network layout. "
+                            "Supported axes for memory estimation are: tp, cp, ep, pp, dp."
+                        )
+                    if name not in axis_order:
+                        axis_order.append(name)
 
-        def _hw_id_for_rank(stage_id: int, tp_rank: int, layout: Optional[RankLayout]):
+                declared = int(getattr(dim, "size", 1))
+                expected = 1
+                for axis_name in dim_axes:
+                    expected *= axis_sizes.get(axis_name, 1)
+                if expected != declared:
+                    raise ValueError(
+                        f"Network dimension '{getattr(dim, 'label', getattr(dim, 'id', '<unnamed>'))}' "
+                        f"size mismatch: declared {declared}, but parallelism factors imply {expected}."
+                    )
+
+            if axis_order:
+                ordered_axes = ["tp", "cp", "ep", "pp", "dp"]
+                axis_order = [axis for axis in ordered_axes if axis in axis_order]
+            if not axis_order:
+                return None
+            if tp > 1 and "tp" not in axis_order:
+                raise ValueError("Network layout must include 'tp' when tensor parallelism > 1.")
+            if cp > 1 and "cp" not in axis_order:
+                raise ValueError("Network layout must include 'cp' when context parallelism > 1.")
+            if ep > 1 and "ep" not in axis_order:
+                raise ValueError("Network layout must include 'ep' when expert parallelism > 1.")
+            if pp > 1 and "pp" not in axis_order:
+                raise ValueError("Network layout must include 'pp' when pipeline parallelism > 1.")
+
+            axis_strides = {}
+            span = 1
+            for axis in axis_order:
+                axis_strides[axis] = span
+                span *= axis_sizes[axis]
+            return axis_order, axis_sizes, axis_strides
+
+        def _hw_id_for_rank(stage_id: int, tp_rank: int, layout):
             if layout is None:
                 return stage_id * par_degree + tp_rank
-            axis_sizes = layout.axis_sizes
-            coords = cluster_coords(
-                layout.axis_order,
-                tp_rank,
-                stage_id,
-                sizes=axis_sizes,
-            )
-            return layout.linearize(coords)
+            axis_order, axis_sizes, axis_strides = layout
+            coords = {}
+            tp_size = axis_sizes.get("tp", 1)
+            cp_size = axis_sizes.get("cp", 1)
+            ep_size = axis_sizes.get("ep", 1)
+            if "tp" in axis_order:
+                coords["tp"] = tp_rank % tp_size
+            if "cp" in axis_order:
+                coords["cp"] = (tp_rank // tp_size) % cp_size
+            if "ep" in axis_order:
+                coords["ep"] = (tp_rank // max(1, tp_size * cp_size)) % ep_size
+            if "pp" in axis_order:
+                if stage_id < 0 or stage_id >= axis_sizes.get("pp", 1):
+                    raise ValueError(f"stage_id {stage_id} is out of range for pp={axis_sizes.get('pp', 1)}")
+                coords["pp"] = stage_id % axis_sizes["pp"]
+
+            linear_rank = 0
+            for axis in axis_order:
+                coord = coords.get(axis, 0)
+                size = axis_sizes.get(axis, 1)
+                if coord < 0 or coord >= size:
+                    raise ValueError(f"Coordinate {coord} for axis '{axis}' is out of range <{size}")
+                stride = axis_strides.get(axis)
+                if stride is None:
+                    raise KeyError(f"Rank layout stride missing for axis '{axis}'")
+                linear_rank += coord * stride
+            return linear_rank
 
         par_degree = max(1, tp * cp * ep)
         layout = None
@@ -610,13 +642,10 @@ class MemoryEstimator:
                     float(per_token_bytes) * float(kv_tokens_local)
                 )
             else:
-                # A stack with no attention block declares no kv_heads and no
-                # heads; it caches no K and no V, so this census contributes
-                # nothing for it.
-                kv_heads = int(getattr(tc, "kv_heads", None) or tc.num_heads or 0)
+                kv_heads = int(getattr(tc, "kv_heads", tc.num_heads))
                 head_dim = getattr(tc, "head_dim", None)
                 if head_dim is None:
-                    head_dim = tc.hidden_dim // tc.num_heads if tc.num_heads else 0
+                    head_dim = tc.hidden_dim // tc.num_heads
                 kv_heads_per_tp = math.ceil(kv_heads / tp)
                 kv_cache_bytes_per_layer = (
                     float(batch_size)
@@ -626,24 +655,6 @@ class MemoryEstimator:
                     * float(precision.kv_cache)
                     * 2.0
                 )
-        if kv_cache_bytes_per_layer:
-            # fws_cim + kvcache_type cim_dram: KV lives on the dedicated
-            # cim.kv_dram tier, not in the DRAM stub (the activation buffer),
-            # so the SRAM check stays activations-only (mirrors the fws_cim
-            # weight exclusion above). The KV-vs-kv_dram side capacity check
-            # is reported by the FWS report (WARN, never raise). Under
-            # cim_sram KV stays here: it shares the activation SRAM.
-            hw_cfg = getattr(tc, "hw_config", None)
-            if str(getattr(hw_cfg, "device_class", "gpu")).lower() == "fws_cim":
-                kv_story = str(
-                    getattr(
-                        getattr(hw_cfg, "inference_config", None),
-                        "kvcache_type",
-                        "hbm_only",
-                    )
-                ).lower()
-                if kv_story == "cim_dram":
-                    kv_cache_bytes_per_layer = 0.0
 
         param_gather_bytes = 0.0
         if mode == "training" and zero3_ephemeral_peak_bytes and dp > 1 and zero_stage >= 3:
@@ -688,29 +699,47 @@ class MemoryEstimator:
 
     def simulate_peak(
         self,
-        memory_program: Any,
+        graph_root: Any,
         memory_data: Dict[str, Any],
         *,
         mode: str,
         filename: Optional[str] = None,
     ) -> Any:
-        """Run memory simulation on the provided FLAT Program.
+        """Run memory simulation on the provided graph root."""
+        def _is_non_flattened(root: Any) -> bool:
+            stack = list(root if isinstance(root, (list, tuple)) else [root])
+            visited = set()
+            while stack:
+                current = stack.pop()
+                if current is None:
+                    continue
+                current_id = id(current)
+                if current_id in visited:
+                    continue
+                visited.add(current_id)
 
-        The legacy ``_is_non_flattened`` graph walk (name sniffing for
-        unexpanded transformer nodes) is replaced by a typed granularity
-        check on the Program (M3b).
-        """
-        from program.ir import Program
+                name = getattr(current, "name", "")
+                if isinstance(name, str) and (
+                    name.startswith("transformer_layer") or name.startswith("vit_block")
+                ):
+                    mem_kind = getattr(current, "mem_kind", None)
+                    if mem_kind == MemKind.TRANSFORMER:
+                        return True
 
-        if not isinstance(memory_program, Program) or (
-            memory_program.meta.misc.get("granularity") != "flat"
-        ):
+                children = getattr(current, "children", None)
+                if isinstance(children, (list, tuple)):
+                    stack.extend(children)
+                elif children is not None:
+                    stack.append(children)
+            return False
+
+        if _is_non_flattened(graph_root):
             raise RuntimeError(
-                "Memory simulation requires a FLAT program. "
-                "Use LLMExecutionDispatcher.build_flat_program_for_memory()."
+                "Memory simulation requires a flattened graph. "
+                "Use LLMExecutionDispatcher.build_flattened_root_for_memory()."
             )
         return self.time_calc._simulate_with_memory(
-            memory_program,
+            graph_root,
             memory_data,
             mode=mode,
             filename=filename,

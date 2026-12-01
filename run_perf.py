@@ -36,25 +36,15 @@ from inference_timing import TimeCalculationLLMInference
 from memory_estimation import estimate_memory
 
 # Cache handling policy for AstraSim integration.
-# Options: "NO_CACHE", "CACHE_READONLY", "CACHE_READWRITE" (spaces accepted).
-#
-# An inherited ``RAPID_ASTRA_CACHE_MODE`` WINS over the module default: every
-# caller that spawns run_perf.py as a subprocess (validation_helpers, the
-# equivalence runner, the sweep drivers) selects the mode through the
-# environment, and silently overriding it here is how a stale AstraSim result
-# cache survives a workload change (restructure BUG_LEDGER A1).
-cache_handling = "CACHE_READWRITE"
-_CACHE_MODES = ("NO_CACHE", "CACHE_READONLY", "CACHE_READWRITE")
-
-
-def _normalize_cache_mode(value, default):
-    normalized = str(value or "").strip().upper().replace(" ", "_")
-    return normalized if normalized in _CACHE_MODES else default
-
-
-os.environ["RAPID_ASTRA_CACHE_MODE"] = _normalize_cache_mode(
-    os.environ.get("RAPID_ASTRA_CACHE_MODE"),
-    _normalize_cache_mode(cache_handling, "CACHE_READWRITE"),
+# Options: "NO CACHE", "CACHE READONLY", "CACHE READWRITE"
+cache_handling = "NO_CACHE"
+_CACHE_MODE_MAP = {
+    "NO CACHE": "NO_CACHE",
+    "CACHE READONLY": "CACHE_READONLY",
+    "CACHE READWRITE": "CACHE_READWRITE",
+}
+os.environ["RAPID_ASTRA_CACHE_MODE"] = _CACHE_MODE_MAP.get(
+    cache_handling.strip().upper(), "CACHE_READWRITE"
 )
 
 # Default location for artifacts emitted by run_perf.
@@ -63,7 +53,12 @@ DEFAULT_OUTPUT_DIR = "output"
 # Global wall-clock timer: report total program runtime at exit
 _program_start_time = time.perf_counter()
 
-from program import _env_flag
+def _env_flag(name: str) -> bool:
+    value = os.environ.get(name)
+    if value is None:
+        return False
+    normalized = value.strip().lower()
+    return normalized not in {"", "0", "false", "no"}
 
 def _report_total_wall_time() -> None:
     try:
@@ -80,18 +75,6 @@ def parse_arguments():
     parser = argparse.ArgumentParser(description="Run performance analysis for GEMM (sanity) or LLM models.")
     parser.add_argument("--hardware_config", required=True, help="Path to the hardware configuration file.")
     parser.add_argument("--model_config", required=True, help="Path to the model configuration file.")
-    # Artifact root. ABSENT is the historical behaviour byte for byte: artifacts
-    # land in <repo>/output/<MODE>. Present, they land in <output_dir>/<MODE>,
-    # which is what lets concurrent runs (two pytest sessions, a DSE sweep) stop
-    # overwriting each other's run directory.
-    parser.add_argument(
-        "--output_dir",
-        default=None,
-        help=(
-            "Root directory for emitted artifacts (default: '%s'). The run "
-            "directory is <output_dir>/<MODE>." % DEFAULT_OUTPUT_DIR
-        ),
-    )
     return parser.parse_args()
 
 def get_mode_from_config(model_config_path):
@@ -323,7 +306,7 @@ def _run_llm_inference(exp_hw_config, exp_model_config, exp_dir, mode):
 
     output_path = os.path.join(exp_dir, "LLM_inference_results.txt")
     os.makedirs(exp_dir, exist_ok=True)
-    with open(output_path, "w") as handle:
+    with open(output_path, "w", encoding="utf-8") as handle:
         handle.write("\n\n==============================================\n")
         handle.write("LLM Inference Results\n")
         handle.write("==============================================\n")
@@ -331,6 +314,13 @@ def _run_llm_inference(exp_hw_config, exp_model_config, exp_dir, mode):
         handle.write(f"Inference Time for batch: {total_time:.2f}s\n")
         handle.write(f"Prefill Time: {inference_timing['prefill_time']:.3f}s\n")
         handle.write(f"Decode Time: {inference_timing['decode_time']:.3f}s\n")
+        if "mtp" in inference_timing:
+            mtp = inference_timing["mtp"]
+            decode_ms = 1000 * inference_timing["decode_time"] / tc_inf.model.decode_len
+            handle.write(f"MTP draft time: {mtp['draft_seconds']:.3f}s\n")
+            handle.write(f"MTP verification time: {mtp['verify_seconds']:.3f}s\n")
+            handle.write(f"MTP expected rounds: {mtp['expected_rounds']:.2f}\n")
+            handle.write(f"Decode time per output token: {decode_ms:.3f} ms\n")
         if replica_count > 1:
             handle.write(f"Inference Replicas: {replica_count}\n")
         handle.write(f"Time to First Token: {inference_timing['time_to_first_token']:.3f}s\n")
@@ -347,15 +337,6 @@ def _run_llm_inference(exp_hw_config, exp_model_config, exp_dir, mode):
         handle.write("\n".join(topology_lines))
         handle.write("\n")
 
-    # FWS-CIM spatial pipeline section (device_class: fws_cim only). calc_time
-    # stashes the lines because this function rewrites the results file above;
-    # absent attribute keeps every GPU run byte-identical.
-    fws_cim_lines = getattr(tc_inf, "fws_cim_report_lines", None)
-    if fws_cim_lines:
-        with open(output_path, "a") as handle:
-            handle.write("\n".join(fws_cim_lines))
-            handle.write("\n")
-
     extend_log(topology_lines, category="network")
     log_message("LLM inference results written to {}".format(output_path), category="results")
     warning_message = tc_inf.memory_capacity_warning()
@@ -363,11 +344,13 @@ def _run_llm_inference(exp_hw_config, exp_model_config, exp_dir, mode):
         log_message(warning_message)
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     args = parse_arguments()
     # Load configurations
     config_hardware_path = args.hardware_config
     config_model_path = args.model_config
-    output_dir = args.output_dir if args.output_dir else DEFAULT_OUTPUT_DIR
+    output_dir = DEFAULT_OUTPUT_DIR
 
     # Read mode from the model configuration file
     mode = get_mode_from_config(config_model_path)

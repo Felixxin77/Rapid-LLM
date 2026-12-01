@@ -79,6 +79,13 @@ class GpuSpec:
     l2_bandwidth_bytes_per_s: float
     hbm_size_bytes: int
     hbm_bandwidth_bytes_per_s: float
+    smem_bandwidth_bytes_per_s: Optional[float] = None
+
+    @property
+    def shared_memory_bandwidth(self) -> float:
+        if self.smem_bandwidth_bytes_per_s is None:
+            return self.hbm_bandwidth_bytes_per_s * _SMEM_BW_HBM_MULTIPLIER
+        return self.smem_bandwidth_bytes_per_s
 
 
 @dataclass(frozen=True)
@@ -260,6 +267,7 @@ class ExtendedRooflineGemmBackend:
         )
         dram = hw_config.tech_config.DRAM
         l2 = hw_config.tech_config.SRAML2
+        smem = hw_config.tech_config.SRAML1
         self._gpu = GpuSpec(
             clock_hz=freq,
             num_sms=num_sms,
@@ -268,6 +276,7 @@ class ExtendedRooflineGemmBackend:
             l2_bandwidth_bytes_per_s=float(l2.bandwidth),
             hbm_size_bytes=int(dram.size),
             hbm_bandwidth_bytes_per_s=float(dram.bandwidth),
+            smem_bandwidth_bytes_per_s=smem.gemm_bandwidth,
         )
         self._warned_precision = False
 
@@ -444,40 +453,25 @@ def _shared_memory_bytes_per_cta(
 def _traffic_accounting(
     problem: GemmProblemSpec, kernel: GemmKernelSpec, grid: GridAccounting
 ) -> TrafficAccounting:
-    dtype_bytes = _BF16_BYTES
-    sector_size = _SECTOR_SIZE_BYTES
+    m_tiles = _tile_length_counts(problem.m, kernel.cta_m)
+    n_tiles = _tile_length_counts(problem.n, kernel.cta_n)
+    k_tiles = _tile_length_counts(problem.k, kernel.cta_k)
 
-    m_tiles = _tile_lengths(problem.m, kernel.cta_m)
-    n_tiles = _tile_lengths(problem.n, kernel.cta_n)
-    k_tiles = _tile_lengths(problem.k, kernel.cta_k)
-
-    a_unique_tx = sum(
-        _sector_round_bytes(m_len * k_len * dtype_bytes, sector_size)
-        for m_len in m_tiles
-        for k_len in k_tiles
-    )
-    b_unique_one_batch_tx = sum(
-        _sector_round_bytes(k_len * n_len * dtype_bytes, sector_size)
-        for n_len in n_tiles
-        for k_len in k_tiles
-    )
+    a_unique_tx = _tiled_operand_bytes(m_tiles, k_tiles)
+    b_unique_one_batch_tx = _tiled_operand_bytes(k_tiles, n_tiles)
     a_requested_tx = problem.batch * grid.blocks_n * a_unique_tx
     b_requested_tx = problem.batch * grid.blocks_m * b_unique_one_batch_tx
     a_unique_dram_tx = problem.batch * a_unique_tx
     b_unique_dram_tx = problem.batch * b_unique_one_batch_tx
 
-    d_store_tx = problem.batch * sum(
-        _sector_round_bytes(m_len * n_len * dtype_bytes, sector_size)
-        for m_len in m_tiles
-        for n_len in n_tiles
-    )
+    d_store_tx = problem.batch * _tiled_operand_bytes(m_tiles, n_tiles)
     l2_read = a_requested_tx + b_requested_tx
     l2_write = d_store_tx
     hbm_read = a_unique_dram_tx + b_unique_dram_tx
     hbm_write = d_store_tx
 
     stage_operand_bytes = _ceil_scalar_bytes(
-        (kernel.cta_m * kernel.cta_k + kernel.cta_k * kernel.cta_n) * dtype_bytes
+        (kernel.cta_m * kernel.cta_k + kernel.cta_k * kernel.cta_n) * _BF16_BYTES
     )
     smem_write = grid.cta_count * grid.k_stages * stage_operand_bytes
     smem_read = grid.cta_count * _shared_memory_bytes_per_cta(problem, kernel, grid)
@@ -532,9 +526,7 @@ def _timeline(
     peak_compute_flops_per_cycle = gpu.tensor_flops_per_s / clock_hz
     peak_hbm_bw_per_cycle = gpu.hbm_bandwidth_bytes_per_s / clock_hz
     peak_l2_bw_per_cycle = gpu.l2_bandwidth_bytes_per_s / clock_hz
-    peak_smem_bw_per_cycle = (
-        gpu.hbm_bandwidth_bytes_per_s * _SMEM_BW_HBM_MULTIPLIER / clock_hz
-    )
+    peak_smem_bw_per_cycle = gpu.shared_memory_bandwidth / clock_hz
 
     shared_latency = _SMEM_LATENCY_CYCLES
     l2_latency = _L2_LATENCY_CYCLES
@@ -915,12 +907,20 @@ def _k_groups(k_extent: int, kernel: GemmKernelSpec) -> int:
     return max(1, _ceil_div(k_per_warp_tile, kernel.warp_k))
 
 
-def _tile_lengths(total: int, tile: int) -> tuple:
-    full, rem = divmod(total, tile)
-    values = [tile] * full
-    if rem:
-        values.append(rem)
-    return tuple(values) or (0,)
+def _tile_length_counts(total: int, tile: int) -> tuple[tuple[int, int], ...]:
+    full, tail = divmod(total, tile)
+    if tail:
+        return ((tile, full), (tail, 1))
+    return ((tile, full),)
+
+
+def _tiled_operand_bytes(row_tiles, column_tiles) -> int:
+    # Round each distinct tile shape before multiplying by its occurrence count.
+    return sum(
+        rows * columns * _sector_round_bytes(height * width * _BF16_BYTES, _SECTOR_SIZE_BYTES)
+        for height, rows in row_tiles
+        for width, columns in column_tiles
+    )
 
 
 def _sector_round_bytes(value: float, sector_size: int) -> int:

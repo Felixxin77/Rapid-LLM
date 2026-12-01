@@ -102,13 +102,6 @@ def vit_head_param_count(
 
 
 def resolve_head_dim(hidden_dim, num_heads, head_dim=None) -> int:
-    # A model whose layers are all recurrent mixers declares no attention block,
-    # so it has no heads and no head dimension. Zero is the honest answer for
-    # it; every attention term computed from this is then zero-sized, which is
-    # what a stack with no attention should contribute. A model that DOES have
-    # heads still gets the strict checks below.
-    if not num_heads and not head_dim:
-        return 0
     if head_dim is None:
         if hidden_dim % num_heads != 0:
             raise ValueError("hidden_dim must be divisible by num_heads when head_dim is not provided")
@@ -122,11 +115,6 @@ def resolve_head_dim(hidden_dim, num_heads, head_dim=None) -> int:
 def attention_dim_sizes(hidden_dim, num_heads, kv_heads, head_dim=None):
     if kv_heads is None:
         kv_heads = num_heads
-    # No attention block, no attention dimensions. A model whose layers are all
-    # recurrent mixers has zero heads, and every size below is then zero rather
-    # than an error about a division that has no meaning for it.
-    if not num_heads:
-        return 0, 0, 0
     head_dim = resolve_head_dim(hidden_dim, num_heads, head_dim=head_dim)
     q_size = num_heads * head_dim
     kv_size = kv_heads * head_dim
@@ -139,188 +127,6 @@ def mla_dim_sizes(num_heads, qk_nope_head_dim, qk_rope_head_dim, v_head_dim):
     v_size = int(num_heads) * int(v_head_dim)
     kv_up_size = int(num_heads) * (int(qk_nope_head_dim) + int(v_head_dim))
     return qk_head_dim, q_size, v_size, kv_up_size
-
-
-# ---------------------------------------------------------------------------
-# Raw parameter census (QIF P6.1)
-#
-# D2 counts TOTAL parameters and ADJ-2 makes that count RAW: every weight that
-# has to occupy cells, active or not. The census below is block-aware so a
-# hybrid layer plan (SSM / linear-attention / short-conv mixers) can be checked
-# against its published parameter total.
-# ---------------------------------------------------------------------------
-
-
-def attention_block_param_count(*, hidden_dim: int, attention) -> int:
-    """Weights of one attention block (MHA / GQA / MLA), biases excluded."""
-    hidden_dim = int(hidden_dim)
-    attn_type = str(getattr(attention, "attention_type", "mha")).lower()
-    num_heads = int(attention.num_heads)
-    if attn_type == "mla":
-        qk_head_dim, q_size, v_size, kv_up_size = mla_dim_sizes(
-            num_heads,
-            attention.qk_nope_head_dim,
-            attention.qk_rope_head_dim,
-            attention.v_head_dim,
-        )
-        q_lora_rank = int(attention.q_lora_rank)
-        kv_lora_rank = int(attention.kv_lora_rank)
-        return (
-            hidden_dim * q_lora_rank
-            + q_lora_rank * q_size
-            + hidden_dim * (kv_lora_rank + int(attention.qk_rope_head_dim))
-            + kv_lora_rank * kv_up_size
-            + v_size * hidden_dim
-        )
-    head_dim, q_size, kv_size = attention_dim_sizes(
-        hidden_dim, num_heads, getattr(attention, "kv_heads", None), head_dim=attention.head_dim
-    )
-    # Gated attention (Qwen3.5) emits a per-head output gate alongside q.
-    q_out = q_size * (2 if bool(getattr(attention, "output_gate", False)) else 1)
-    return hidden_dim * q_out + 2 * hidden_dim * kv_size + q_size * hidden_dim
-
-
-def ssm_block_param_count(*, hidden_dim: int, ssm) -> int:
-    """Weights of one state-space mixer block (Mamba-1 scan or Mamba-2 SSD)."""
-    hidden_dim = int(hidden_dim)
-    d_inner = int(ssm.resolve_d_inner(hidden_dim))
-    d_state = int(ssm.d_state)
-    d_conv = int(ssm.d_conv)
-    if str(ssm.variant).lower() == "mamba2":
-        n_groups = int(ssm.n_groups)
-        n_heads = int(ssm.n_heads)
-        conv_channels = d_inner + 2 * n_groups * d_state
-        return (
-            hidden_dim * (2 * d_inner + 2 * n_groups * d_state + n_heads)
-            + conv_channels * d_conv
-            + d_inner * hidden_dim
-            + 3 * n_heads  # A_log, D, dt_bias
-        )
-    dt_rank = int(ssm.dt_rank)
-    return (
-        hidden_dim * 2 * d_inner
-        + d_inner * d_conv
-        + d_inner * (dt_rank + 2 * d_state)
-        + dt_rank * d_inner
-        + d_inner * d_state  # A
-        + d_inner  # D
-        + d_inner * hidden_dim
-    )
-
-
-def linear_attention_block_param_count(*, hidden_dim: int, linear_attention) -> int:
-    """Weights of one linear-attention (gated delta rule) block."""
-    hidden_dim = int(hidden_dim)
-    key_dim = int(linear_attention.key_dim)
-    value_dim = int(linear_attention.value_dim)
-    num_value_heads = int(linear_attention.num_value_heads)
-    qkv_out = 2 * key_dim + value_dim
-    if bool(linear_attention.output_gate):
-        qkv_out += value_dim
-    gate_out = num_value_heads * (2 if bool(linear_attention.decay_gate) else 1)
-    return (
-        hidden_dim * qkv_out
-        + hidden_dim * gate_out
-        + (2 * key_dim + value_dim) * int(linear_attention.conv_kernel)
-        + value_dim * hidden_dim
-        + 2 * num_value_heads  # A_log, dt_bias
-    )
-
-
-def short_conv_block_param_count(*, hidden_dim: int, short_conv) -> int:
-    """Weights of one short causal depthwise-conv mixer block."""
-    hidden_dim = int(hidden_dim)
-    conv_dim = int(short_conv.conv_dim)
-    return (
-        hidden_dim * int(short_conv.in_proj_streams) * conv_dim
-        + conv_dim * int(short_conv.kernel_size)
-        + conv_dim * hidden_dim
-    )
-
-
-def ffn_param_count(*, hidden_dim: int, intermediate_size: int, gated: bool) -> int:
-    """Weights of one FFN: gate+up+down when gated, up+down otherwise."""
-    return (3 if gated else 2) * int(hidden_dim) * int(intermediate_size)
-
-
-def _layer_ffn_param_count(model, layer_idx: int, block_kind: str, *, gated: bool) -> int:
-    hidden_dim = int(model.hidden_dim)
-    if model.moe_layer_mask[layer_idx]:
-        moe = model.moe
-        shared_dim = int(model.ffn_dims.get("shared_expert", moe.moe_intermediate_size))
-        params = int(moe.num_experts) * ffn_param_count(
-            hidden_dim=hidden_dim, intermediate_size=moe.moe_intermediate_size, gated=gated
-        )
-        params += hidden_dim * int(moe.num_experts)  # router
-        params += int(moe.n_shared_experts) * ffn_param_count(
-            hidden_dim=hidden_dim, intermediate_size=shared_dim, gated=gated
-        )
-        return params
-    return ffn_param_count(
-        hidden_dim=hidden_dim,
-        intermediate_size=model.ffn_dim_for(block_kind),
-        gated=gated,
-    )
-
-
-def model_raw_param_count(model) -> int:
-    """Total RAW parameters of an LLM config (D2 total, ADJ-2 raw).
-
-    Counts weight matrices only: embeddings (twice when untied), the mixer
-    block of every layer the layer plan names, and the FFN / MoE block that
-    layer carries. Depth-shared groups (ADJ-3) store their tensors once and
-    pay only the per-invocation LoRA on every later layer of the group.
-
-    Norms, biases and rotary tables are omitted: they are under 0.1% of every
-    model in the matrix, and the P6.1 gate that consumes this runs at 3%.
-    """
-    if is_vit_style(model.model_type):
-        raise ValueError(
-            "model_raw_param_count counts LLM configs; a ViT encoder's census "
-            "lives in vit_patch_embed_param_count / vit_head_param_count."
-        )
-    hidden_dim = int(model.hidden_dim)
-    gated = uses_gated_mlp(model.model_type, getattr(model, "swiglu_mlp", False))
-
-    total = int(model.vocab_size) * hidden_dim
-    if not bool(model.tied_embeddings):
-        total += int(model.vocab_size) * hidden_dim
-
-    shared_repeats = {}
-    for group in getattr(model, "shared_weight_groups", ()) or ():
-        for layer_idx in group.layers[1:]:
-            shared_repeats[int(layer_idx)] = group
-
-    for layer_idx, block_kinds in enumerate(model.layer_mixers):
-        group = shared_repeats.get(layer_idx)
-        if group is not None:
-            if group.lora_rank:
-                # Per-invocation LoRA projectors: one down, one up.
-                total += 2 * hidden_dim * int(group.lora_rank)
-            continue
-        for block_kind in block_kinds:
-            if block_kind == "attention":
-                total += attention_block_param_count(
-                    hidden_dim=hidden_dim, attention=model.attention
-                )
-            elif block_kind == "ssm":
-                total += ssm_block_param_count(hidden_dim=hidden_dim, ssm=model.ssm)
-            elif block_kind == "linear_attn":
-                total += linear_attention_block_param_count(
-                    hidden_dim=hidden_dim, linear_attention=model.linear_attention
-                )
-            elif block_kind == "short_conv":
-                total += short_conv_block_param_count(
-                    hidden_dim=hidden_dim, short_conv=model.short_conv
-                )
-            elif block_kind in ("ffn", "moe"):
-                total += _layer_ffn_param_count(model, layer_idx, block_kind, gated=gated)
-            else:
-                raise ValueError(f"unknown block kind {block_kind!r} in the layer plan")
-        if model.ffn_per_layer:
-            total += _layer_ffn_param_count(model, layer_idx, block_kinds[0], gated=gated)
-
-    return int(total)
 
 
 def mla_attention_param_sizes(
@@ -731,15 +537,6 @@ def multihead_decoder_gemm(self, batch_size, seq_len, d_model, num_heads, kv_hea
 
 
     """
-    # A pure-recurrence stack declares no attention block at all, so it has no
-    # heads to share and no kv_heads to divide by. Fall the KV grouping back to
-    # one group per head; every attention GEMM below is then shaped from a head
-    # count of 0 and contributes nothing, which is the honest census for a model
-    # whose layers are all mixers.
-    if not num_heads:
-        kv_heads = kv_heads or 1
-    elif kv_heads is None:
-        kv_heads = num_heads
     assert num_heads % kv_heads == 0, "num_heads must be divisible by kv_heads"
     head_dim, q_size, kv_size = attention_dim_sizes(
         d_model,
@@ -1094,59 +891,79 @@ def estimate_inference_memory(exp_hw_config, exp_model_config, **kwargs):
 
     prefill_peak_gb = 0.0
     if prefill_len > 0:
-        if tc.ssm is not None and tc.cim_model is None:
-            (workload, _), _ = tc._prepare_layer_plan_graphs(
-                batch_size=batch_size, seq_len=prefill_len, total_seq_len=seq_len)
-        else:
-            transformer_timings, node_breakdown = tc.compute_all_gemm_and_node_times(
+        transformer_timings, node_breakdown = tc.compute_all_gemm_and_node_times(
+            batch_size,
+            vocab_size,
+            hidden_dim,
+            prefill_len,
+            num_heads,
+            kv_heads,
+            intermediate_size,
+            num_SMs,
+            use_moe_override=False,
+        )
+        moe_transformer_timings = None
+        moe_node_breakdown = None
+        if tc.use_moe and any(getattr(tc, "moe_layer_mask", []) or []):
+            moe_transformer_timings, moe_node_breakdown = tc.compute_all_gemm_and_node_times(
                 batch_size,
                 vocab_size,
                 hidden_dim,
                 prefill_len,
                 num_heads,
                 kv_heads,
-                intermediate_size,
+                tc.moe_intermediate_size,
                 num_SMs,
-                use_moe_override=False,
+                use_moe_override=True,
             )
-            moe_transformer_timings = None
-            moe_node_breakdown = None
-            if tc.use_moe and any(getattr(tc, "moe_layer_mask", []) or []):
-                moe_transformer_timings, moe_node_breakdown = tc.compute_all_gemm_and_node_times(
-                    batch_size,
-                    vocab_size,
-                    hidden_dim,
-                    prefill_len,
-                    num_heads,
-                    kv_heads,
-                    tc.moe_intermediate_size,
-                    num_SMs,
-                    use_moe_override=True,
-                )
-            workload, _ = tc._prepare_execution_graphs(
-                node_breakdown=node_breakdown,
-                transformer_timings=transformer_timings,
-                moe_node_breakdown=moe_node_breakdown,
-                moe_transformer_timings=moe_transformer_timings,
-                batch_size=batch_size,
-                seq_len=prefill_len,
-                hidden_dim=hidden_dim,
-                intermediate_size=intermediate_size,
-                vocab_size=vocab_size,
-                include_pipeline_backward=False,
-                include_transformer_backward=False,
-            )
-        dispatcher = LLMExecutionDispatcher(tc, workload)
-        prefill_program = dispatcher.build_flat_program_for_memory()
+        (
+            pipeline_graph,
+            pipeline_root,
+            _,
+            _,
+            transformer_graph,
+            transformer_forward_root,
+            transformer_backward_root,
+            moe_transformer_graph,
+            moe_transformer_forward_root,
+            moe_transformer_backward_root,
+            interconnect_params,
+        ) = tc._prepare_execution_graphs(
+            node_breakdown=node_breakdown,
+            transformer_timings=transformer_timings,
+            moe_node_breakdown=moe_node_breakdown,
+            moe_transformer_timings=moe_transformer_timings,
+            batch_size=batch_size,
+            seq_len=prefill_len,
+            hidden_dim=hidden_dim,
+            intermediate_size=intermediate_size,
+            vocab_size=vocab_size,
+            include_pipeline_backward=False,
+            include_transformer_backward=False,
+        )
+        dispatcher = LLMExecutionDispatcher(
+            time_calc=tc,
+            pipeline_graph=pipeline_graph,
+            pipeline_root=pipeline_root,
+            interconnect_params=interconnect_params,
+            transformer_graph=transformer_graph,
+            transformer_forward_root=transformer_forward_root,
+            transformer_backward_root=transformer_backward_root,
+            moe_transformer_graph=moe_transformer_graph,
+            moe_transformer_forward_root=moe_transformer_forward_root,
+            moe_transformer_backward_root=moe_transformer_backward_root,
+        )
+        prefill_root = dispatcher.build_flattened_root_for_memory()
         prefill_memory_data = mem_estimator.build_memory_data(
             mode="inference",
             batch_size=batch_size,
             seq_len=prefill_len,
             kv_cache_tokens=0 if getattr(tc, "disable_kv_cache", False) else prefill_len,
         )
-        tc.workload = workload
+        tc._add_mtp_memory(prefill_memory_data)
+        tc.pipeline_graph = pipeline_graph
         _, prefill_peak_gb = mem_estimator.simulate_peak(
-            prefill_program,
+            prefill_root,
             prefill_memory_data,
             mode="inference",
             filename="memory_graph_prefill",
@@ -1154,6 +971,7 @@ def estimate_inference_memory(exp_hw_config, exp_model_config, **kwargs):
 
     decode_peak_gb = 0.0
     if decode_len > 0:
+        query_tokens = min(tc.mtp.guesses + 1, decode_len)
         decode_gemm_shapes = process_decode_gemm_shapes(
             tc,
             batch_size=batch_size,
@@ -1164,24 +982,51 @@ def estimate_inference_memory(exp_hw_config, exp_model_config, **kwargs):
             intermediate_size=tc.moe_intermediate_size if tc.use_moe else intermediate_size,
             vocab_size=vocab_size,
             model_type=tc.model_type,
+            query_tokens=query_tokens,
         )
-        (decode_workload, _), _ = tc.prepare_decode_graphs(
+        (
+            decode_pipeline_graph,
+            decode_pipeline_root,
+            _,
+            _,
+            decode_transformer_graph,
+            decode_transformer_forward_root,
+            decode_transformer_backward_root,
+            decode_moe_transformer_graph,
+            decode_moe_transformer_forward_root,
+            decode_moe_transformer_backward_root,
+            decode_interconnect_params,
+        ), _ = tc.prepare_decode_graphs(
             batch_size=batch_size,
             total_seq_len=seq_len,
             gemm_shapes=decode_gemm_shapes,
+            query_tokens=query_tokens,
         )
-        decode_dispatcher = LLMExecutionDispatcher(tc, decode_workload)
-        decode_program = decode_dispatcher.build_flat_program_for_memory()
+        decode_dispatcher = LLMExecutionDispatcher(
+            time_calc=tc,
+            pipeline_graph=decode_pipeline_graph,
+            pipeline_root=decode_pipeline_root,
+            interconnect_params=decode_interconnect_params,
+            transformer_graph=decode_transformer_graph,
+            transformer_forward_root=decode_transformer_forward_root,
+            transformer_backward_root=decode_transformer_backward_root,
+            moe_transformer_graph=decode_moe_transformer_graph,
+            moe_transformer_forward_root=decode_moe_transformer_forward_root,
+            moe_transformer_backward_root=decode_moe_transformer_backward_root,
+        )
+        decode_root = decode_dispatcher.build_flattened_root_for_memory()
         decode_memory_data = mem_estimator.build_memory_data(
             mode="inference",
             batch_size=batch_size,
-            seq_len=1,
+            seq_len=query_tokens,
             gemm_shapes=decode_gemm_shapes,
             kv_cache_tokens=0 if getattr(tc, "disable_kv_cache", False) else seq_len,
+            flash_attention=False if tc.mtp.guesses else None,
         )
-        tc.workload = decode_workload
+        tc._add_mtp_memory(decode_memory_data)
+        tc.pipeline_graph = decode_pipeline_graph
         _, decode_peak_gb = mem_estimator.simulate_peak(
-            decode_program,
+            decode_root,
             decode_memory_data,
             mode="inference",
             filename="memory_graph_decode",
@@ -1219,25 +1064,17 @@ def _test_mem_req_total(exp_hw_config, exp_model_config, **kwargs):
 # ====================================================================
 
 def kv_cache_token_bytes(batch_size, kv_heads, head_dim, precision_bytes):
-    """Return total bytes to store K+V for a single new token.
-
-    A model with no attention block caches nothing: there is no K and no V to
-    hold, so the answer is 0 bytes rather than an error about a head count that
-    does not exist for it.
-    """
-    if not kv_heads or not head_dim:
-        return 0
+    """Return total bytes to store K+V for a single new token."""
     return batch_size * kv_heads * head_dim * precision_bytes * 2
 
 
-def autoregressive_decoder_gemm(self, batch_size, current_seq_len, d_model, num_heads, kv_heads, intermediate_size, vocab_size, model_type="gpt"):
+def autoregressive_decoder_gemm(self, batch_size, current_seq_len, d_model, num_heads, kv_heads, intermediate_size, vocab_size, model_type="gpt", query_tokens=1):
     """
     Generate GEMM shapes for a single decode step in autoregressive generation.
 
     Key differences from training/prefill GEMMs:
-    - Sequence length is typically 1 (generating one token at a time)
-    - Attention over growing KV-cache (current_seq_len)
-    - Always uses KV-cache (one-token query, cached keys/values)
+    - Token-local operations process the current query block.
+    - Attention queries the shared KV sequence of length current_seq_len.
 
     Parameters:
         batch_size (int): Batch size (B)
@@ -1247,15 +1084,13 @@ def autoregressive_decoder_gemm(self, batch_size, current_seq_len, d_model, num_
         kv_heads (int): Number of key/value heads (H_kv)
         intermediate_size (int): First FFN layer output dimension (typically 4 * D)
         vocab_size (int): Vocabulary size (V)
+        query_tokens (int): Number of new positions processed by the decode call.
 
     Returns:
         OrderedDict: GEMM shapes [M, K, N] for decode step operations
     """
-    # No attention block means no heads to group; see multihead_decoder_gemm.
-    if not num_heads:
-        kv_heads = kv_heads or 1
-    elif kv_heads is None:
-        kv_heads = num_heads
+    if not 1 <= query_tokens <= current_seq_len:
+        raise ValueError("query_tokens must be between 1 and current_seq_len")
     assert num_heads % kv_heads == 0, "num_heads must be divisible by kv_heads"
     head_dim, q_size, kv_size = attention_dim_sizes(
         d_model,
@@ -1274,7 +1109,7 @@ def autoregressive_decoder_gemm(self, batch_size, current_seq_len, d_model, num_
     if attention_type == "mla" and run_type == "inference":
         runtime_ops = mla_decode_runtime_op_shapes(
             batch_size=batch_size,
-            query_seq_len=1,
+            query_seq_len=query_tokens,
             hidden_dim=d_model,
             num_heads=num_heads,
             q_lora_rank=self.q_lora_rank,
@@ -1292,33 +1127,32 @@ def autoregressive_decoder_gemm(self, batch_size, current_seq_len, d_model, num_
             self.qk_rope_head_dim,
             self.v_head_dim,
         )
-        gemms["qkv_proj"] = (batch_size, 1, d_model, proxy_sizes["qkv_output_size"])
+        gemms["qkv_proj"] = (batch_size, query_tokens, d_model, proxy_sizes["qkv_output_size"])
         gemms["attention_score"] = (
             batch_size * num_heads,
-            1,
+            query_tokens,
             int(self.kv_lora_rank) + int(self.qk_rope_head_dim),
             current_seq_len,
         )
         gemms["attention_output"] = (
             batch_size * num_heads,
-            1,
+            query_tokens,
             current_seq_len,
             proxy_sizes["attention_output_size"],
         )
         gemms["output_proj"] = (
             batch_size,
-            1,
+            query_tokens,
             proxy_sizes["output_proj_input_size"],
             d_model,
         )
     else:
-        # QKV Projection: Only the new token (seq_len = 1)
-        gemms["qkv_proj"] = (batch_size, 1, d_model, q_size + 2 * kv_size)
+        gemms["qkv_proj"] = (batch_size, query_tokens, d_model, q_size + 2 * kv_size)
 
         # Attention Score: Q(new) @ K(cached+new)
         gemms["attention_score"] = (
             batch_size * kv_heads,
-            1 * shared_heads,
+            query_tokens * shared_heads,
             head_dim,
             current_seq_len,
         )
@@ -1326,16 +1160,16 @@ def autoregressive_decoder_gemm(self, batch_size, current_seq_len, d_model, num_
         # Attention Output: attention_weights @ V(cached+new)
         gemms["attention_output"] = (
             batch_size * kv_heads,
-            1 * shared_heads,
+            query_tokens * shared_heads,
             current_seq_len,
             head_dim,
         )
 
     # === POST-ATTENTION LAYERS (same regardless of cache) ===
 
-    # Output projection & FFNs only process the new token
+    # Output projection and FFNs process the current query positions.
     if not (attention_type == "mla" and run_type == "inference"):
-        gemms["output_proj"] = (batch_size, 1, q_size, d_model)
+        gemms["output_proj"] = (batch_size, query_tokens, q_size, d_model)
     projected_dim = (
         2 * intermediate_size
         if uses_gated_mlp(model_type, swiglu_mlp=getattr(self, "swiglu_mlp", False))
@@ -1349,13 +1183,13 @@ def autoregressive_decoder_gemm(self, batch_size, current_seq_len, d_model, num_
             else moe_intermediate
         )
         # MoE GEMM shapes use token-owner dimensions; dispatch/combine modeled separately.
-        gemms["ffn1"] = (batch_size, 1, d_model, projected_dim)
-        gemms["ffn2"] = (batch_size, 1, moe_intermediate, d_model)
+        gemms["ffn1"] = (batch_size, query_tokens, d_model, projected_dim)
+        gemms["ffn2"] = (batch_size, query_tokens, moe_intermediate, d_model)
     else:
-        gemms["ffn1"] = (batch_size, 1, d_model, projected_dim) 
-        gemms["ffn2"] = (batch_size, 1, intermediate_size, d_model)
-    gemms["linear"] = (batch_size, 1, d_model, vocab_size)
-    gemms["router"] = (batch_size, 1, d_model, getattr(self, "moe_num_experts", 1))
+        gemms["ffn1"] = (batch_size, query_tokens, d_model, projected_dim)
+        gemms["ffn2"] = (batch_size, query_tokens, intermediate_size, d_model)
+    gemms["linear"] = (batch_size, query_tokens, d_model, vocab_size)
+    gemms["router"] = (batch_size, query_tokens, d_model, getattr(self, "moe_num_experts", 1))
 
     return gemms
 
@@ -1370,6 +1204,7 @@ def process_decode_gemm_shapes(
     intermediate_size,
     vocab_size,
     model_type="gpt",
+    query_tokens=1,
 ):
     """
     Process decode GEMM shapes and reshape them into 3D.
@@ -1379,14 +1214,6 @@ def process_decode_gemm_shapes(
 
     Integrates with existing RAPID-LLM GEMM processing infrastructure.
     """
-    # Only the GPU recurrent Program bypasses attention GEMM adaptation. CIM
-    # still consumes these shapes before entering its mapped evaluator.
-    if (
-        getattr(getattr(self, "hw_config", None), "device_class", "gpu") != "fws_cim"
-        and getattr(self, "layer_mixers", ())
-        and not any("attention" in kinds for kinds in self.layer_mixers)
-    ):
-        return {}
     # Generate decode GEMM shapes in 4D
     gemm_shapes_4d = autoregressive_decoder_gemm(
         self,
@@ -1398,6 +1225,7 @@ def process_decode_gemm_shapes(
         intermediate_size=intermediate_size,
         vocab_size=vocab_size,
         model_type=model_type,
+        query_tokens=query_tokens,
     )
 
     processed = OrderedDict()
@@ -1411,35 +1239,3 @@ def process_decode_gemm_shapes(
             processed[key] = reshape_gemm_to_3d(shape)
 
     return processed
-
-
-
-
-
-
-if __name__ == "__main__":
-
-    
-    exp_hw_config_path = "configs/hardware-config/a100_80GB.yaml"
-    exp_model_config_path = "configs/model-config/LLM.yaml"
-    exp_hw_path = os.path.expandvars(os.path.expanduser(exp_hw_config_path))
-    exp_model_path = os.path.expandvars(os.path.expanduser(exp_model_config_path))
-    exp_hw_config = config.parse_config(exp_hw_path, config_type="hardware")
-    exp_model_config = config.parse_config(exp_model_path, config_type="LLM")
-    summary = estimate_inference_memory(
-        exp_hw_config,
-        exp_model_config,
-    )
-    print("Memory Estimator Smoke Test")
-    print(f"Prefill peak memory (per gpu): {summary['prefill_peak_gb']:.2f} GiB")
-    print(f"Final decode peak memory (per gpu): {summary['decode_peak_gb']:.2f} GiB")
-    print(f"Max peak memory (per gpu): {summary['max_peak_gb']:.2f} GiB")
-    if summary["capacity_gb"] is None:
-        print("Hardware memory capacity (per gpu): unknown")
-    else:
-        print(f"Hardware memory capacity (per gpu): {summary['capacity_gb']:.2f} GiB")
-    if summary["headroom_gb"] is None:
-        print("Memory headroom: unknown")
-    else:
-        print(f"Memory headroom: {summary['headroom_gb']:.2f} GiB")
-    print(f"Output dir: {summary['output_dir']}")
