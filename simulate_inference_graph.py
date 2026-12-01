@@ -26,8 +26,11 @@ import shutil
 from typing import Any, Callable, Dict, List, Tuple, Optional
 from dataclasses import dataclass
 
+import numpy as np
+
 from simulate_train_graph import Graph
 import llm_util
+from speculative_mtp import MTPConfig
 from train_timing import LLMExecutionDispatcher
 
 @dataclass
@@ -54,6 +57,7 @@ class InferenceConfig:
     tp_sp: bool = False  # sequence-parallel toggle
     # Decode sampling configuration
     sample_every: int = 32  # Sample every N decode steps
+    mtp: MTPConfig = MTPConfig()
 
 @dataclass
 class DecodeSample:
@@ -92,6 +96,7 @@ class DecodeGraph(Graph):
         self.model_config = model_config
         self.time_calc_cls = time_calc_cls
         self._decode_sample_root: Optional[str] = None
+        self.mtp_metrics = None
         self.use_moe = config.use_moe
         self.num_experts = config.num_experts
         self.top_k = config.top_k
@@ -113,7 +118,7 @@ class DecodeGraph(Graph):
         self.v_head_dim = getattr(attention_cfg, "v_head_dim", None)
         self.run_type = str(getattr(model_cfg, "run_type", "inference")).lower()
 
-    def build_decode_graph(self) -> Tuple[float, List[DecodeSample]]:
+    def build_decode_graph(self) -> Tuple[float, float, List[DecodeSample]]:
         """
         Build decode phase using sample-based approach for efficiency.
 
@@ -121,36 +126,20 @@ class DecodeGraph(Graph):
         and integrate between sample points using linear interpolation.
 
         Returns:
-            Tuple of (total_decode_time, list_of_decode_samples)
+            Tuple of (total_decode_time, energy, list_of_decode_samples)
         """
-        # Determine decode steps we actually simulate
-        sample_points = self._generate_sample_points()
+        if self.config.mtp.guesses:
+            return self._build_mtp_graph()
 
-        # Execute graphs at sample points
         decode_samples = []
-        query_tokens = 1  # Course helper H2: new tokens per decode call (Projects 3 and 4)
-        for step_id in sample_points:
+        for step_id in self._generate_sample_points():
             generated_tokens = step_id + 1
             total_seq_len = self.config.seq_len + generated_tokens
-
-            gemm_shapes = llm_util.process_decode_gemm_shapes(
-                self,
-                batch_size=self.config.batch_size,
-                current_seq_len=total_seq_len,
-                d_model=self.config.hidden_dim,
-                num_heads=self.config.num_heads,
-                kv_heads=self.config.kv_heads,
-                intermediate_size=self.moe_intermediate_size if self.use_moe else self.config.intermediate_size,
-                vocab_size=self.config.vocab_size,
-                model_type=self.model_config.model_config.model_type,
-                query_tokens=query_tokens,
-            )
 
             sample_time, sample_energy = self._execute_decode_step(
                 step_id=step_id,
                 total_seq_len=total_seq_len,
-                gemm_shapes=gemm_shapes,
-                query_tokens=query_tokens,
+                gemm_shapes=self._decode_gemm_shapes(total_seq_len),
             )
 
             decode_samples.append(
@@ -168,23 +157,99 @@ class DecodeGraph(Graph):
 
         return total_decode_time, total_decode_energy, decode_samples
 
+    def _decode_gemm_shapes(self, total_seq_len, query_tokens=1):
+        return llm_util.process_decode_gemm_shapes(
+            self,
+            batch_size=self.config.batch_size,
+            current_seq_len=total_seq_len,
+            d_model=self.config.hidden_dim,
+            num_heads=self.config.num_heads,
+            kv_heads=self.config.kv_heads,
+            intermediate_size=self.moe_intermediate_size if self.use_moe else self.config.intermediate_size,
+            vocab_size=self.config.vocab_size,
+            model_type=self.model_config.model_config.model_type,
+            query_tokens=query_tokens,
+        )
+
+    def _build_mtp_graph(self) -> Tuple[float, float, List[DecodeSample]]:
+        mtp = self.config.mtp
+        output = self.config.decode_len
+        last_full_round = max(0, output - 1 - mtp.guesses)
+        # Interpolate only between full-width rounds. Price each smaller tail round.
+        sample_points = [step for step in self._generate_sample_points() if step < last_full_round]
+        sample_points.extend(range(last_full_round, output))
+        samples = []
+        costs = []
+        draft_model = self._make_time_calc()
+        for step in sample_points:
+            prefix_len = self.config.seq_len + step
+            guesses = min(mtp.guesses, output - step - 1)
+            query_tokens = guesses + 1
+            total_seq_len = prefix_len + query_tokens
+            verify_time, verify_energy = self._execute_decode_step(
+                step_id=step,
+                total_seq_len=total_seq_len,
+                gemm_shapes=self._decode_gemm_shapes(total_seq_len, query_tokens),
+                query_tokens=query_tokens,
+            )
+            draft_time, draft_energy = draft_model._mtp_draft_cost(
+                batch_size=self.config.batch_size,
+                total_seq_len=prefix_len + 1,
+                guesses=guesses,
+            )
+            output_per_round = mtp.tokens_per_round(guesses)
+            round_energy = draft_energy + verify_energy
+            costs.append((draft_time, verify_time, round_energy))
+            samples.append(DecodeSample(
+                step_id=step,
+                current_seq_len=total_seq_len,
+                execution_time=(draft_time + verify_time) / output_per_round,
+                execution_energy=round_energy / output_per_round,
+                graph_root=None,
+                kv_cache_tokens=total_seq_len,
+            ))
+
+        # Every sequence in the batch follows the same representative output prefix.
+        visits = np.asarray(mtp.round_visits(output))
+        positions = np.arange(output)
+        draft_total, verify_total, energy_total = (
+            float(np.dot(visits, np.interp(positions, sample_points, values)))
+            for values in zip(*costs, strict=True)
+        )
+        expected_rounds = float(visits.sum())
+        active_guesses = np.minimum(mtp.guesses, output - 1 - positions)
+        prefix_reads = (self.config.seq_len + positions) * (self.config.num_layers + active_guesses)
+        self.mtp_metrics = {
+            "draft_seconds": draft_total,
+            "verify_seconds": verify_total,
+            "first_round_seconds": costs[0][0] + costs[0][1],
+            "expected_rounds": expected_rounds,
+            "mean_tokens_per_round": output / expected_rounds,
+            "kv_prefix_token_layer_reads": float(np.dot(visits, prefix_reads)),
+        }
+        print(f"[mtp] expected rounds={expected_rounds:.2f}, "
+              f"draft={draft_total:.4f}s, verification={verify_total:.4f}s")
+        return draft_total + verify_total, energy_total, samples
+
     def _generate_sample_points(self) -> List[int]:
         """Generate decode step sample points based on sampling configuration."""
-        sample_points = []
-
-        # Always sample step 0 (first decode step)
-        sample_points.append(0)
-
-        # Sample at regular intervals
-        for step_id in range(self.config.sample_every - 1, self.config.decode_len, self.config.sample_every):
-            sample_points.append(step_id)
-
-        # Always sample the last step if configured
-        last_step = self.config.decode_len - 1
-        if last_step not in sample_points:
-            sample_points.append(last_step)
-
+        sample_points = {0, self.config.decode_len - 1}
+        sample_points.update(range(
+            self.config.sample_every - 1, self.config.decode_len, self.config.sample_every
+        ))
         return sorted(sample_points)
+
+    def _make_time_calc(self):
+        if not self.hw_config or not self.model_config:
+            raise RuntimeError("Hardware config and model config are required for decode step execution.")
+        if not self.time_calc_cls:
+            raise RuntimeError("time_calc_cls must be provided for decode execution.")
+        return self.time_calc_cls(
+            hw_config=self.hw_config,
+            model_config=self.model_config,
+            mode="LLM",
+            output_dir="./output/LLM/",
+        )
 
     def _execute_decode_step(
         self,
@@ -193,20 +258,9 @@ class DecodeGraph(Graph):
         total_seq_len: int,
         gemm_shapes: Dict[str, Tuple[int, ...]],
         query_tokens: int = 1,
-    ) -> float:
-        """Execute decode step using appropriate RAPID-LLM execution mode."""
-
-        if not self.hw_config or not self.model_config:
-            raise RuntimeError("Hardware config and model config are required for decode step execution.")
-        if not self.time_calc_cls:
-            raise RuntimeError("time_calc_cls must be provided for decode execution.")
-
-        temp_time_calc = self.time_calc_cls(
-            hw_config=self.hw_config,
-            model_config=self.model_config,
-            mode="LLM",
-            output_dir="./output/LLM/",
-        )
+    ) -> Tuple[float, float]:
+        """Execute a decode call using the configured RAPID-LLM backend."""
+        temp_time_calc = self._make_time_calc()
 
         base_dir = temp_time_calc.output_dir.rstrip(os.sep)
         sample_dir = None
@@ -272,7 +326,7 @@ class DecodeGraph(Graph):
             )
         return result.total_time, energy
 
-    def _integrate_decode_samples(self, samples: List[DecodeSample]) -> float:
+    def _integrate_decode_samples(self, samples: List[DecodeSample]) -> Tuple[float, float]:
         """
         Integrate execution times between sample points using linear interpolation.
 
@@ -364,7 +418,7 @@ class InferenceEngine:
         self.time_calc_cls = time_calc_cls
 
 
-    def _build_decode_graph(self) -> Tuple[float, List[DecodeSample]]:
+    def _build_decode_graph(self) -> Tuple[float, float, List[DecodeSample]]:
         """
         Build decode phase using sample-based approach with proper RAPID-LLM integration.
 

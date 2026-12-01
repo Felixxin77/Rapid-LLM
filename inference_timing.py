@@ -28,6 +28,7 @@ from train_timing import (
 )
 from memory_estimation import MemoryEstimator
 from simulate_inference_graph import DecodeSample, InferenceConfig, InferenceEngine
+from speculative_mtp import MTPConfig
 import llm_util
 import json
 from timing_model import CollectiveType, CommSpec, DirectionTiming, OperationTiming, OperationGroup
@@ -55,6 +56,16 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
     def __init__(self, hw_config, model_config, mode, output_dir: Optional[str] = None):
         super().__init__(hw_config, model_config, mode, output_dir)
         self._raw_model_config = model_config
+        self.mtp = MTPConfig.from_project_param(self.project_param)
+        self.mtp_metrics = None
+        self.mtp_prefill_memory_bytes = None
+        if self.mtp.guesses:
+            if (self.tp, self.pp, self.cp) != (1, 1, 1):
+                raise ValueError("MTP requires a single GPU per inference replica")
+            if self.num_moe_layers or self.attention_type == "mla" or llm_util.is_vit_style(self.model_type):
+                raise ValueError("MTP supports dense language models with MHA or GQA")
+            if self.disable_kv_cache:
+                raise ValueError("MTP requires a KV cache")
 
     def _build_decode_transformer_results(
         self,
@@ -127,7 +138,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         gemm_output_proj = gemm_shapes["output_proj"]
         gemm_ffn1 = gemm_shapes["ffn1"]
         gemm_ffn2 = gemm_shapes["ffn2"]
-        # FlashAttention is not used during single-token (incremental) decoding.
+        # Decode attention uses separate score, softmax, and output kernels.
         run_type = str(
             getattr(
                 self,
@@ -138,7 +149,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         mla_decode = str(getattr(self, "attention_type", "mha")).lower() == "mla" and run_type == "inference"
 
 
-        output_seq_len = 1  # tokens per decode call; query_tokens (H2) is threaded but unused
+        output_seq_len = query_tokens
 
         transformer_timings: Dict[str, OperationTiming] = {}
 
@@ -497,6 +508,9 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             self.hidden_dim,
             self.vocab_size,
         )
+        # The speculative path batches the shared output projection over all positions.
+        if query_tokens > 1 or self.mtp.guesses:
+            linear_shape = gemm_shapes["linear"]
         linear_softmax_f, linear_softmax_mem = self.get_linear_softmax_f(linear_shape)
         if getattr(self, "disable_embedding_unembedding", False):
             linear_softmax_f = 0.0
@@ -660,7 +674,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             moe_node_breakdown=moe_node_breakdown,
             moe_transformer_timings=moe_transformer_timings,
             batch_size=batch_size,
-            seq_len=1,
+            seq_len=query_tokens,
             hidden_dim=self.hidden_dim,
             intermediate_size=self.intermediate_size,
             vocab_size=self.vocab_size,
@@ -670,6 +684,39 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             block_timings_by_kind=None,  # helper H4: extra layer kinds (Project 2)
             layer_block_kinds=(),
         ), energy
+
+    def _mtp_draft_cost(self, *, batch_size: int, total_seq_len: int, guesses: int) -> Tuple[float, float]:
+        if not guesses:
+            return 0.0, 0.0
+
+        timings, layer = self._build_decode_transformer_results(
+            batch_size=batch_size,
+            total_seq_len=total_seq_len,
+            use_moe_layer=False,
+        )
+        hidden = self.hidden_dim
+        projection_time, _, _, projection_memory = self.get_gemm_time(
+            batch_size, 2 * hidden, hidden, name="mtp_projection_f"
+        )
+        module_time = projection_time + layer["transformer_time_f"] + layer["linear_softmax_f"]
+        projection_flops = 4 * batch_size * hidden**2
+        projection_hbm = self._mem_levels(projection_memory).get("L3", 0.0)
+        projection_energy = (
+            projection_flops * self.core.nominal_energy_per_flop
+            + projection_hbm * self.DRAM.dynamic_energy_per_bit * 8
+        )
+        module_energy = self.calc_energy(timings, 0) + projection_energy
+        return guesses * module_time, guesses * module_energy
+
+    def _add_mtp_memory(self, memory_data: dict) -> Tuple[float, float]:
+        if not self.mtp.guesses:
+            return 0.0, 0.0
+        projection_weights = 2 * self.hidden_dim**2 * self.precision.parameters
+        module_weights = memory_data["weight_mem_per_layer_dense"] + projection_weights
+        module_kv = memory_data["kv_cache_bytes_per_layer"]
+        per_device = memory_data["extra_static_bytes_per_device"]
+        per_device[0] = per_device.get(0, 0.0) + self.mtp.guesses * (module_weights + module_kv)
+        return self.mtp.guesses * module_weights, self.mtp.guesses * module_kv
     
     def calc_energy(self, transformer_timings: Dict[str, OperationTiming], cross_layer_comm) -> float:
         """
@@ -876,6 +923,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 seq_len=prefill_len,
                 kv_cache_tokens=0 if getattr(self, "disable_kv_cache", False) else prefill_len,
             )
+            self.mtp_prefill_memory_bytes = self._add_mtp_memory(prefill_memory_data)
             prefill_root = dispatcher.build_flattened_root_for_memory()
             _, prefill_peak_gb = mem_estimator.simulate_peak(
                 prefill_root,
@@ -886,6 +934,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
 
         decode_peak_gb = prefill_peak_gb
         if decode_len > 0:
+            decode_query_tokens = min(self.mtp.guesses + 1, decode_len)
             decode_gemm_shapes = llm_util.process_decode_gemm_shapes(
                 self,
                 batch_size=batch_size,
@@ -896,7 +945,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 intermediate_size=self.moe_intermediate_size if self.use_moe else intermediate_size,
                 vocab_size=vocab_size,
                 model_type=self.model_type,
-                query_tokens=1,  # H2: tokens per decode call for the decode memory peak
+                query_tokens=decode_query_tokens,
             )
             (
                 decode_pipeline_graph,
@@ -914,7 +963,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
                 batch_size=batch_size,
                 total_seq_len=self.seq_len,
                 gemm_shapes=decode_gemm_shapes,
-                query_tokens=1,
+                query_tokens=decode_query_tokens,
             )
             decode_dispatcher = LLMExecutionDispatcher(
                 time_calc=self,
@@ -932,10 +981,12 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             decode_memory_data = mem_estimator.build_memory_data(
                 mode="inference",
                 batch_size=batch_size,
-                seq_len=1,
+                seq_len=decode_query_tokens,
                 gemm_shapes=decode_gemm_shapes,
                 kv_cache_tokens=self.seq_len,
+                flash_attention=False if self.mtp.guesses else None,
             )
+            self._add_mtp_memory(decode_memory_data)
             original_pipeline_graph = self.pipeline_graph
             try:
                 self.pipeline_graph = decode_pipeline_graph
@@ -991,12 +1042,12 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
 
         return total_time, total_energy
 
-    def calc_decode_time(self) -> Tuple[float, List[DecodeSample]]:
+    def calc_decode_time(self) -> Tuple[float, float, List[DecodeSample]]:
         """
         Calculate autoregressive decode phase execution time using sample-based approach.
 
         Returns:
-            float: Total decode phase execution time
+            Tuple of total decode time, energy, and sampled results.
         """
         # Get inference sampling configuration
         sample_every = self.model.inference_sample_every
@@ -1028,6 +1079,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             tp_sp=self.tp_sp,
             moe_dp=self.moe_dp,
             sample_every=sample_every,
+            mtp=self.mtp,
         )
 
 
@@ -1039,9 +1091,9 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             time_calc_cls=TimeCalculationLLMInference,
         )
 
-        # Build decode phase using sample-based approach with real RAPID-LLM integration
-        # decode_time, decode_energy, decode_samples = inference_engine._build_decode_graph()
-        return inference_engine._build_decode_graph()
+        result = inference_engine._build_decode_graph()
+        self.mtp_metrics = inference_engine.decode_graph.mtp_metrics
+        return result
 
     def calc_total_inference_time(self) -> dict:
         """
@@ -1057,7 +1109,9 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         total_time = prefill_time + decode_time
 
         time_to_first_token = prefill_time
-        if decode_samples:
+        if self.mtp_metrics is not None:
+            time_to_first_token += self.mtp_metrics["first_round_seconds"]
+        elif decode_samples:
             time_to_first_token += decode_samples[0].execution_time
 
         head_dim = getattr(self, "head_dim", None)
@@ -1081,11 +1135,14 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         decode_len = self.model.decode_len
         num_layers = self.num_layers
 
-        prefill_store_bytes = token_bytes * prefill_len * num_layers
-        decode_store_bytes = token_bytes * decode_len * num_layers
+        cache_layers = num_layers + self.mtp.guesses
+        prefill_store_bytes = token_bytes * prefill_len * cache_layers
+        decode_store_bytes = token_bytes * decode_len * cache_layers
         decode_fetch_bytes = token_bytes * num_layers * (
             decode_len * (prefill_len + self.seq_len) // 2
         )
+        if self.mtp_metrics is not None:
+            decode_fetch_bytes = token_bytes * self.mtp_metrics["kv_prefix_token_layer_reads"]
 
         def _to_gib(byte_val: int) -> str:
             gib_val = byte_val / (1024 ** 3)
@@ -1126,7 +1183,7 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
         )
 
 
-        return {
+        results = {
             "prefill_time": prefill_time,
             "decode_time": decode_time,
             "total_inference_time": total_time,
@@ -1136,6 +1193,9 @@ class TimeCalculationLLMInference(TimeCalculationLLM):
             "kv_cache_decode_fetch_bytes": decode_fetch_bytes,
             "decode_tokens_per_s": decode_rates,
         }
+        if self.mtp_metrics is not None:
+            results["mtp"] = self.mtp_metrics
+        return results
 
     @staticmethod
     def _decode_token_rates(

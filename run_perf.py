@@ -306,7 +306,7 @@ def _run_llm_inference(exp_hw_config, exp_model_config, exp_dir, mode):
 
     output_path = os.path.join(exp_dir, "LLM_inference_results.txt")
     os.makedirs(exp_dir, exist_ok=True)
-    with open(output_path, "w") as handle:
+    with open(output_path, "w", encoding="utf-8") as handle:
         handle.write("\n\n==============================================\n")
         handle.write("LLM Inference Results\n")
         handle.write("==============================================\n")
@@ -314,6 +314,13 @@ def _run_llm_inference(exp_hw_config, exp_model_config, exp_dir, mode):
         handle.write(f"Inference Time for batch: {total_time:.2f}s\n")
         handle.write(f"Prefill Time: {inference_timing['prefill_time']:.3f}s\n")
         handle.write(f"Decode Time: {inference_timing['decode_time']:.3f}s\n")
+        if "mtp" in inference_timing:
+            mtp = inference_timing["mtp"]
+            decode_ms = 1000 * inference_timing["decode_time"] / tc_inf.model.decode_len
+            handle.write(f"MTP draft time: {mtp['draft_seconds']:.3f}s\n")
+            handle.write(f"MTP verification time: {mtp['verify_seconds']:.3f}s\n")
+            handle.write(f"MTP expected rounds: {mtp['expected_rounds']:.2f}\n")
+            handle.write(f"Decode time per output token: {decode_ms:.3f} ms\n")
         if replica_count > 1:
             handle.write(f"Inference Replicas: {replica_count}\n")
         handle.write(f"Time to First Token: {inference_timing['time_to_first_token']:.3f}s\n")
@@ -337,6 +344,8 @@ def _run_llm_inference(exp_hw_config, exp_model_config, exp_dir, mode):
         log_message(warning_message)
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
     args = parse_arguments()
     # Load configurations
     config_hardware_path = args.hardware_config

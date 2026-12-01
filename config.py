@@ -268,6 +268,7 @@ class SRAMConfig:
     util: float
     size: float = None
     bandwidth: float = None
+    gemm_bandwidth: float | None = None  # Optional extended-roofline shared-memory bandwidth.
 
     @classmethod
     def from_dict(cls, sram_config_dict):
@@ -282,6 +283,7 @@ class SRAMConfig:
             util=sram_config_dict["util"],
             size=sram_config_dict.get("size", None),
             bandwidth=sram_config_dict.get("bandwidth", None),
+            gemm_bandwidth=sram_config_dict.get("gemm_bandwidth"),
         )
 
 

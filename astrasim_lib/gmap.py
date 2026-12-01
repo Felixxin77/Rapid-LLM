@@ -21,16 +21,14 @@ import math
 import os
 import tempfile
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from .layout_utils import build_subset_strides
 
-import scotchpy
-from scotchpy.common import proper_int as sct_i
-from scotchpy.maporder import Mapping as ScotchMapping
-from scotchpy import strat as scotch_strat
+if TYPE_CHECKING:
+    import scotchpy
 
 _EDGE_WEIGHT_SCALE_BYTES = 1024 * 1024 * 1024  # convert bytes -> gigabytes for SCOTCH stability
 
@@ -288,6 +286,8 @@ class GMapCollector:
         return path
 
     def build_csr(self) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+        from scotchpy.common import proper_int as sct_i
+
         nbrs = [[] for _ in range(self.vertex_count)]
         weights = [[] for _ in range(self.vertex_count)]
         for (src, dst), weight in self._edge_weights.items():
@@ -389,6 +389,11 @@ def begin_collection(
 def finalize_collection(collector: Optional[GMapCollector]) -> Optional[MappingResult]:
     if collector is None:
         return None
+    try:
+        import scotchpy
+    except ImportError as exc:
+        raise RuntimeError("optimize_2dmap requires Scotchpy and the native SCOTCH library.") from exc
+
     graph_path = collector.emit_graph()
     xadj, adjncy, adjwgt = collector.build_csr()
     g = scotchpy.Graph()
@@ -452,6 +457,8 @@ def _infer_target_dims(collector: GMapCollector) -> Tuple[int, int]:
 
 
 def _build_architecture(topology: str, dims: Tuple[int, int]):
+    import scotchpy
+
     dim_x, dim_y = dims
     topo = topology.lower()
     arch = scotchpy.Arch()
@@ -496,6 +503,9 @@ def _write_metrics_report(path: str, before: str, after: str) -> None:
 def _collect_map_metrics(
     graph: scotchpy.Graph, arch: scotchpy.Arch, parttab: np.ndarray, *, run_map: bool
 ) -> str:
+    from scotchpy import strat as scotch_strat
+    from scotchpy.maporder import Mapping as ScotchMapping
+
     mapping = ScotchMapping()
     graph.map_init(mapping, arch, parttab=parttab)
     try:

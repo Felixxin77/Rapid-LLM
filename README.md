@@ -12,12 +12,97 @@ how RAPID-LLM prices a decode step. For the course projects, read
 
 ## Setup (Python 3.12)
 
+From the repository root, create a virtual environment and install the project dependencies.
+Reproduction runs on the CPU and uses the supplied model and hardware YAMLs as inputs.
+
+### Linux and macOS
+
 ```bash
-python -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -r requirements.txt pytest
-pytest -q                           # should pass
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
 ```
+
+### Windows PowerShell
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+```
+
+## ECE 201C Project 4: MTP speculative decoding
+
+This implementation models multi-token prediction (MTP) for MiMo-7B in BF16
+on one A100 with 80 GiB of memory. The analytical simulator runs on the CPU.
+The course evaluation compares three-draft MTP with ordinary autoregressive
+decoding and reports decode latency per token, speedup, and peak memory.
+
+### Reproduce the presentation
+
+Run `python reproduce.py` from the repository root with the virtual environment active.
+You can also run it through the environment's Python directly.
+
+```bash
+.venv/bin/python reproduce.py
+```
+
+```powershell
+.\.venv\Scripts\python.exe reproduce.py
+```
+
+The script runs the required evaluation, all three case studies and their bottleneck probes,
+and the FastMTP comparison. It then writes the presentation tables and plots to
+`output/reproduction/`. Use `--workers 1` to run the sweep serially or `--output-dir PATH`
+to choose another output directory. The default uses up to six CPU workers.
+
+The required evaluation uses the course
+[MiMo-7B model](configs/model-config/course_project/mimo_7b_inf.yaml) and
+[A100 hardware](configs/hardware-config/course_project/a100_80GB_1gpu.yaml) configurations.
+It fixes the prompt at 2,048 tokens and uses batches 32 and 64, output lengths 128 and 256,
+and three drafts with acceptance probabilities 0.6 and 0.8. The case studies vary draft
+depth, acceptance, batch size, HBM bandwidth and peak FLOPS. They use 256 output tokens.
+The [saved original baseline](output/mtp_original/results.json) is used for the four
+regression comparisons. The FastMTP comparison uses digitized rates and acceptance
+lengths recorded in the project code.
+
+Open `output/reproduction/presentation_results.md` for tables and metrics labeled by slide.
+The following paths are relative to `output/reproduction/`.
+
+| Presentation result | Generated file |
+| --- | --- |
+| Slides 4, 6–7, 10 and 12. Expected tokens per round, required decode latency, speedup, peak memory and request latency | `presentation_results.md`, `mtp/results.json` |
+| Slide 8. Speedup vs. speculation depth and the fastest tested depth at each acceptance probability | `mtp_case_studies/case1_depth.png`, `mtp_case_studies/results.json` |
+| Slide 9. Speedup and throughput vs. batch size, memory infeasibility and bandwidth/compute sensitivity | `mtp_case_studies/case2_batch.png`, `mtp_case_studies/results.json` |
+| Slide 11. Throughput and speedup across the hardware sweep | `mtp_case_studies/case3_hardware.png`, `mtp_case_studies/case3_ratio.png`, `mtp_case_studies/results.json` |
+| Slides 12–13. Comparison with FastMTP Figure 3 | `presentation_results.md`, `mtp_public/public_check.json` |
+| Project report. First-round speedup and break-even acceptance | `mtp/acceptance_sweep.png`, `mtp/results.json` |
+
+The run directories also include each case's model YAML, timing log and memory-capacity summary.
+The hardware sweep saves the scaled hardware YAMLs beside those runs.
+
+### Run individual experiments
+
+To run a subset with the virtual environment active, use the following commands from the
+repository root. These commands use the original experiment output directories.
+
+```bash
+python -m experiments.mtp.run
+python -m experiments.mtp.case_studies --workers 6
+python -m experiments.mtp.plot_case_studies
+python -m experiments.mtp.run --public-check --output-dir output/mtp_public
+```
+
+To run the unit tests in the same environment, install pytest with
+`python -m pip install pytest`, then run `python -m pytest -q`. The AstraSim ET
+tests can skip when their optional converter dependencies are absent.
+
+The [project report](experiments/mtp/REPORT.md) covers the required matrix,
+the break-even acceptance rate, and the comparison with FastMTP. The
+[case studies](experiments/mtp/CASE_STUDIES.md) cover speculation depth, batch
+size, and the balance between peak FLOPS and HBM bandwidth. Both reports link
+to the corresponding result snapshots and figures.
+
+The implementation builds on the [RAPID-LLM course branch](https://github.com/gkarfakis19/Rapid-LLM/tree/course)
+at commit `ce9bfe7dacbc9cfda8a8338afc9d994b16d40c9c`.
 
 ## Running one config
 
